@@ -1,0 +1,11 @@
+{
+  "name": "campuscloud-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:rls": "node --env-file=.env verify_rls.mjs"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.121.0"
+  }
+}
