@@ -86,6 +86,37 @@ export function AuthProvider({ children }) {
     }
   }, [session, loadProfile]);
 
+  useEffect(() => {
+    const userId = session?.user?.id;
+    if (!isSupabaseConfigured || !supabase || !userId) return undefined;
+
+    const handleFocus = () => {
+      loadProfile(userId);
+    };
+    window.addEventListener('focus', handleFocus);
+
+    const channel = supabase
+      .channel(`profile-sync-${userId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'profiles',
+          filter: `id=eq.${userId}`,
+        },
+        () => {
+          loadProfile(userId);
+        }
+      )
+      .subscribe();
+
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      supabase.removeChannel(channel);
+    };
+  }, [session?.user?.id, loadProfile]);
+
   const signOut = useCallback(async () => {
     if (!supabase) return;
     await supabase.auth.signOut();

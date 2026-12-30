@@ -8,6 +8,7 @@ export function AuthPage() {
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
   const [registerNumber, setRegisterNumber] = useState('');
+  const [role, setRole] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
@@ -47,6 +48,9 @@ export function AuthPage() {
         if (cleanRegNo.length < 2) {
           throw new Error('Register number must be at least 2 characters.');
         }
+        if (role !== 'student' && role !== 'teacher') {
+          throw new Error('Please select a role (Student or Teacher).');
+        }
         if (password.length < 6) {
           throw new Error('Password must be at least 6 characters.');
         }
@@ -58,6 +62,7 @@ export function AuthPage() {
             data: {
               full_name: cleanName,
               register_number: cleanRegNo,
+              role,
             },
           },
         });
@@ -148,6 +153,23 @@ export function AuthPage() {
                   onChange={(e) => setRegisterNumber(e.target.value)}
                   required
                 />
+              </div>
+
+              <div className="field">
+                <label htmlFor="role">Role</label>
+                <select
+                  id="role"
+                  className="select"
+                  value={role}
+                  onChange={(e) => setRole(e.target.value)}
+                  required
+                >
+                  <option value="" disabled>
+                    Select role
+                  </option>
+                  <option value="student">Student</option>
+                  <option value="teacher">Teacher</option>
+                </select>
               </div>
             </>
           ) : null}

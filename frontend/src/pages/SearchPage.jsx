@@ -1,6 +1,7 @@
 import { Fragment, useState } from 'react';
 import { Download, FileSearch, Search } from 'lucide-react';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
+import { useAuth } from '../hooks/useAuth';
 import { createSignedDownloadUrl } from '../lib/files';
 import { supabase } from '../lib/supabase';
 
@@ -24,6 +25,8 @@ function HighlightedSnippet({ text }) {
 }
 
 export function SearchPage() {
+  const { profile } = useAuth();
+  const isAdmin = profile?.role === 'administrator';
   const [query, setQuery] = useState('');
   const [results, setResults] = useState([]);
   const [hasSearched, setHasSearched] = useState(false);
@@ -73,9 +76,12 @@ export function SearchPage() {
             Search Inside PDFs
           </h2>
           <p className="muted" style={{ margin: '0.2rem 0 0' }}>
-            Full-text search across your Personal Drive PDFs and class notes you belong to.
+            {isAdmin
+              ? 'Administrator oversight: full-text search across all indexed class notes and Drive PDFs.'
+              : 'Full-text search across your Personal Drive PDFs and class notes you belong to.'}
           </p>
         </div>
+        {isAdmin ? <span className="badge badge-role">Admin Oversight</span> : null}
       </div>
 
       <form className="inline-add" onSubmit={handleSearch} style={{ marginBottom: '1rem' }}>

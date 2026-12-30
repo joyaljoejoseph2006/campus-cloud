@@ -104,6 +104,34 @@ def verify_supabase_token(authorization: Optional[str] = Header(default=None)) -
     return user_id
 
 
+def _fetch_single_row(res) -> Optional[dict]:
+    if not res or not getattr(res, "data", None):
+        return None
+    if isinstance(res.data, list):
+        return res.data[0] if res.data else None
+    return res.data if isinstance(res.data, dict) else None
+
+
+def _extract_signed_url(signed) -> Optional[str]:
+    if not signed:
+        return None
+    if isinstance(signed, dict):
+        data = signed.get("data") if isinstance(signed.get("data"), dict) else {}
+        return (
+            signed.get("signedURL")
+            or signed.get("signedUrl")
+            or signed.get("signed_url")
+            or data.get("signedURL")
+            or data.get("signedUrl")
+            or data.get("signed_url")
+        )
+    return (
+        getattr(signed, "signed_url", None)
+        or getattr(signed, "signedURL", None)
+        or getattr(signed, "signedUrl", None)
+    )
+
+
 class IndexRequest(BaseModel):
     file_id: str
 
@@ -124,31 +152,34 @@ def resolve_share(token: str):
             "id, active, file_id, files(id, file_name, mime_type, size_bytes, bucket_id, storage_path, scope)"
         )
         .eq("token", token)
-        .maybe_single()
+        .limit(1)
         .execute()
     )
 
-    share_row = share_res.data
+    share_row = _fetch_single_row(share_res)
     if not share_row or not share_row.get("active"):
         raise HTTPException(
             status_code=404,
             detail="Share link not found or has been turned off by the owner.",
         )
 
-    file_info = share_row.get("files")
-    if not file_info or file_info.get("scope") != "drive":
+    raw_files = share_row.get("files")
+    file_info = raw_files[0] if isinstance(raw_files, list) and raw_files else raw_files
+    if not isinstance(file_info, dict) or file_info.get("scope") != "drive":
         raise HTTPException(status_code=404, detail="Shared file is unavailable.")
 
+    bucket_id = file_info.get("bucket_id")
+    storage_path = (file_info.get("storage_path") or "").lstrip("/")
+    if not bucket_id or not storage_path:
+        raise HTTPException(status_code=404, detail="Shared file storage metadata is missing.")
+
     expires_in = 60
-    signed = sb.storage.from_(file_info["bucket_id"]).create_signed_url(
-        file_info["storage_path"], expires_in
-    )
-    download_url = (
-        signed.get("signedURL")
-        or signed.get("signedUrl")
-        or (signed.get("data") or {}).get("signedUrl")
-        or (signed.get("data") or {}).get("signedURL")
-    )
+    try:
+        signed = sb.storage.from_(bucket_id).create_signed_url(storage_path, expires_in)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to create signed URL: {exc}") from exc
+
+    download_url = _extract_signed_url(signed)
     if not download_url:
         raise HTTPException(status_code=500, detail="Could not generate signed URL.")
 
@@ -171,10 +202,10 @@ def index_pdf(body: IndexRequest, user_id: str = Depends(verify_supabase_token))
         sb.table("profiles")
         .select("id, role, status")
         .eq("id", user_id)
-        .maybe_single()
+        .limit(1)
         .execute()
     )
-    profile = prof_res.data
+    profile = _fetch_single_row(prof_res)
     if not profile or profile.get("status") != "approved":
         raise HTTPException(status_code=403, detail="Approved user account required.")
 
@@ -183,21 +214,21 @@ def index_pdf(body: IndexRequest, user_id: str = Depends(verify_supabase_token))
         sb.table("files")
         .select("id, owner_id, scope, class_id, bucket_id, storage_path, file_name, mime_type")
         .eq("id", body.file_id)
-        .maybe_single()
+        .limit(1)
         .execute()
     )
-    file_row = file_res.data
+    file_row = _fetch_single_row(file_res)
     if not file_row:
         raise HTTPException(status_code=404, detail="File record not found.")
 
     # 3. Verify caller has permission to index this file
     scope = file_row["scope"]
+    is_admin = profile.get("role") == "administrator"
     if scope == "drive":
-        if file_row["owner_id"] != user_id:
+        if file_row["owner_id"] != user_id and not is_admin:
             raise HTTPException(status_code=403, detail="Not authorized to index this file.")
     elif scope == "note":
         is_owner = file_row["owner_id"] == user_id
-        is_admin = profile.get("role") == "administrator"
         is_class_teacher = False
         if not (is_owner or is_admin):
             mem_res = (
@@ -205,10 +236,11 @@ def index_pdf(body: IndexRequest, user_id: str = Depends(verify_supabase_token))
                 .select("member_role")
                 .eq("class_id", file_row["class_id"])
                 .eq("user_id", user_id)
-                .maybe_single()
+                .limit(1)
                 .execute()
             )
-            is_class_teacher = bool(mem_res.data and mem_res.data.get("member_role") == "teacher")
+            mem_row = _fetch_single_row(mem_res)
+            is_class_teacher = bool(mem_row and mem_row.get("member_role") == "teacher")
         if not (is_owner or is_admin or is_class_teacher):
             raise HTTPException(status_code=403, detail="Not authorized to index this class note.")
     else:
@@ -223,7 +255,8 @@ def index_pdf(body: IndexRequest, user_id: str = Depends(verify_supabase_token))
 
     # 5. Download PDF bytes and extract text page by page
     try:
-        pdf_bytes = sb.storage.from_(file_row["bucket_id"]).download(file_row["storage_path"])
+        storage_path = (file_row["storage_path"] or "").lstrip("/")
+        pdf_bytes = sb.storage.from_(file_row["bucket_id"]).download(storage_path)
         reader = PdfReader(io.BytesIO(pdf_bytes))
 
         pages_to_insert = []

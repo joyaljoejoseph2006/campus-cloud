@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { BookOpen, ClipboardCheck, Download, FileText, Radio, RefreshCw, Trash2, Upload } from 'lucide-react';
+import { BookOpen, ClipboardCheck, Download, FileText, Image, Mic, Plus, Radio, RefreshCw, Trash2, Upload, Users, Video } from 'lucide-react';
 import { AssignmentsSection } from '../components/AssignmentsSection';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
 import { useAuth } from '../hooks/useAuth';
@@ -12,6 +12,9 @@ import {
 } from '../lib/files';
 import { indexPdfFile, isPythonApiConfigured } from '../lib/pythonApi';
 import { supabase } from '../lib/supabase';
+
+const SEMESTERS = ['S1', 'S2', 'S3', 'S4', 'S5', 'S6'];
+const BATCHES = ['A Batch', 'B Batch'];
 
 function isPdfNote(fileOrRow) {
   const mime = (fileOrRow?.type || fileOrRow?.mime_type || '').toLowerCase();
@@ -34,6 +37,8 @@ export function ClassesPage() {
   const [classSubTab, setClassSubTab] = useState('notes');
   const [myMemberRole, setMyMemberRole] = useState(null);
   const [notes, setNotes] = useState([]);
+  const [enrolledStudents, setEnrolledStudents] = useState([]);
+  const [loadingStudents, setLoadingStudents] = useState(false);
 
   const [loadingClasses, setLoadingClasses] = useState(true);
   const [loadingNotes, setLoadingNotes] = useState(false);
@@ -43,18 +48,43 @@ export function ClassesPage() {
 
   // Teacher upload state
   const [noteTitle, setNoteTitle] = useState('');
+  const [noteSemester, setNoteSemester] = useState('');
+  const [noteBatch, setNoteBatch] = useState('');
   const [noteFile, setNoteFile] = useState(null);
   const [uploading, setUploading] = useState(false);
   const [busyId, setBusyId] = useState(null);
+
+  // Teacher: create class inline form
+  const [showCreateClass, setShowCreateClass] = useState(false);
+  const [newClassName, setNewClassName] = useState('');
+  const [newClassCode, setNewClassCode] = useState('');
+  const [newClassDesc, setNewClassDesc] = useState('');
+  const [newClassSemester, setNewClassSemester] = useState('S1');
+  const [newClassBatch, setNewClassBatch] = useState('A Batch');
+  const [newClassFiles, setNewClassFiles] = useState([]);
+  const [creatingClass, setCreatingClass] = useState(false);
+
+  // Semester / Batch filter (for both teachers and students)
+  const [filterSemester, setFilterSemester] = useState('ALL');
+  const [filterBatch, setFilterBatch] = useState('ALL');
 
   const loadClasses = useCallback(async () => {
     setLoadingClasses(true);
     setError('');
 
-    const { data, error: clsErr } = await supabase
+    let { data, error: clsErr } = await supabase
       .from('classes')
-      .select('id, name, code, description, created_at')
+      .select('id, name, code, description, semester, batch, created_at')
       .order('code', { ascending: true });
+
+    if (clsErr && /semester|batch/i.test(clsErr.message || '')) {
+      const fallback = await supabase
+        .from('classes')
+        .select('id, name, code, description, created_at')
+        .order('code', { ascending: true });
+      data = fallback.data;
+      clsErr = fallback.error;
+    }
 
     if (clsErr) {
       setError(clsErr.message || 'Failed to load your classes.');
@@ -108,6 +138,15 @@ export function ClassesPage() {
         setNotes(notesRes.data || []);
       }
 
+      setLoadingStudents(true);
+      const { data: rosterData } = await supabase
+        .from('class_members')
+        .select('id, user_id, member_role, profiles(id, full_name, register_number, email, role)')
+        .eq('class_id', classId)
+        .eq('member_role', 'student');
+      setEnrolledStudents(rosterData || []);
+      setLoadingStudents(false);
+
       setLoadingNotes(false);
     },
     [user]
@@ -115,6 +154,24 @@ export function ClassesPage() {
 
   useEffect(() => {
     loadClasses();
+  }, [loadClasses]);
+
+  // Live Realtime updates when teachers create or update classes
+  useEffect(() => {
+    const channel = supabase
+      .channel('classes-list-live')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'classes' },
+        () => {
+          loadClasses();
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
   }, [loadClasses]);
 
   useEffect(() => {
@@ -168,6 +225,10 @@ export function ClassesPage() {
   async function handleUploadNote(e) {
     e.preventDefault();
     if (!noteFile || !selectedClassId) return;
+    if (!noteSemester || !noteBatch) {
+      setError('Please select both Semester (S1–S6) and Batch (A Batch / B Batch) before uploading.');
+      return;
+    }
 
     setError('');
     setActionMsg('');
@@ -177,6 +238,7 @@ export function ClassesPage() {
     const safeName = sanitizeFileName(noteFile.name);
     const storagePath = `${selectedClassId}/${Date.now()}_${safeName}`;
     const pdf = isPdfNote(noteFile);
+    const finalTitle = `[${noteSemester} | ${noteBatch}] ${noteTitle.trim() || noteFile.name}`;
 
     try {
       const { error: uploadErr } = await supabase.storage
@@ -199,7 +261,7 @@ export function ClassesPage() {
           file_name: noteFile.name,
           mime_type: noteFile.type || 'application/octet-stream',
           size_bytes: noteFile.size,
-          title: noteTitle.trim() || null,
+          title: finalTitle,
           index_status: pdf ? 'pending' : 'not_applicable',
         })
         .select('id')
@@ -257,9 +319,125 @@ export function ClassesPage() {
     }
   }
 
+  function handleAddClassMedia(category, fileList) {
+    const picked = Array.from(fileList || []);
+    if (picked.length === 0) return;
+    setNewClassFiles((prev) => [
+      ...prev,
+      ...picked.map((file) => ({ category, file })),
+    ]);
+  }
+
+  async function handleCreateClass(e) {
+    e.preventDefault();
+    if (!user) return;
+    const cleanName = newClassName.trim();
+    const cleanCode = newClassCode.trim().toUpperCase();
+    if (cleanName.length < 2 || cleanCode.length < 2) {
+      setError('Class name and code must each be at least 2 characters.');
+      return;
+    }
+
+    setCreatingClass(true);
+    setError('');
+    setActionMsg('');
+
+    try {
+      const { data: created, error: clsErr } = await supabase
+        .from('classes')
+        .insert({
+          name: cleanName,
+          code: cleanCode,
+          description: newClassDesc.trim() || null,
+          semester: newClassSemester,
+          batch: newClassBatch,
+          created_by: user.id,
+        })
+        .select('id, name, code, description, semester, batch, created_at')
+        .single();
+
+      if (clsErr) throw clsErr;
+
+      const { error: memErr } = await supabase.from('class_members').insert({
+        class_id: created.id,
+        user_id: user.id,
+        member_role: 'teacher',
+      });
+
+      if (memErr) throw memErr;
+
+      let uploadedCount = 0;
+      const pdfIds = [];
+      for (const item of newClassFiles) {
+        const f = item.file;
+        const safeName = sanitizeFileName(f.name);
+        const storagePath = `${created.id}/${Date.now()}_${uploadedCount}_${safeName}`;
+        const pdf = isPdfNote(f);
+
+        const { error: upErr } = await supabase.storage
+          .from('notes')
+          .upload(storagePath, f, {
+            contentType: f.type || 'application/octet-stream',
+            upsert: false,
+          });
+        if (upErr) throw upErr;
+
+        const { data: fileRow, error: fileErr } = await supabase
+          .from('files')
+          .insert({
+            owner_id: user.id,
+            scope: 'note',
+            class_id: created.id,
+            bucket_id: 'notes',
+            storage_path: storagePath,
+            file_name: f.name,
+            mime_type: f.type || 'application/octet-stream',
+            size_bytes: f.size,
+            title: `${item.category}: ${f.name}`,
+            index_status: pdf ? 'pending' : 'not_applicable',
+          })
+          .select('id')
+          .single();
+
+        if (fileErr) {
+          await supabase.storage.from('notes').remove([storagePath]);
+          throw fileErr;
+        }
+        uploadedCount += 1;
+        if (pdf && fileRow?.id) pdfIds.push(fileRow.id);
+      }
+
+      setNewClassName('');
+      setNewClassCode('');
+      setNewClassDesc('');
+      setNewClassFiles([]);
+      setShowCreateClass(false);
+      setActionMsg(
+        uploadedCount > 0
+          ? `Created class "${created.code} — ${created.name}" and uploaded ${uploadedCount} file(s).`
+          : `Created class "${created.code} — ${created.name}".`
+      );
+      await loadClasses();
+      setSelectedClassId(created.id);
+
+      if (isPythonApiConfigured() && pdfIds.length > 0) {
+        for (const id of pdfIds) {
+          await triggerNoteIndexing(id);
+        }
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to create class.');
+    } finally {
+      setCreatingClass(false);
+    }
+  }
+
   const selectedClass = classes.find((c) => c.id === selectedClassId) || null;
+  const isAdmin = profile?.role === 'administrator';
+  const isTeacherOrAdmin = profile?.role === 'teacher';
+  const effectiveMemberRole = profile?.role === 'teacher' && myMemberRole ? 'teacher' : myMemberRole;
   const canUploadNotes =
-    myMemberRole === 'teacher' && (profile?.role === 'teacher' || profile?.role === 'administrator');
+    effectiveMemberRole === 'teacher' && profile?.role === 'teacher';
 
   if (loadingClasses) {
     return (
@@ -277,12 +455,231 @@ export function ClassesPage() {
     );
   }
 
+  const createClassForm = showCreateClass ? (
+    <form
+      className="subpanel"
+      onSubmit={handleCreateClass}
+      style={{ marginBottom: '1rem' }}
+    >
+      <div className="card-header" style={{ marginBottom: '0.25rem' }}>
+        <strong style={{ fontSize: '0.95rem' }}>Create / Upload New Class</strong>
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          onClick={() => setShowCreateClass(false)}
+        >
+          Cancel
+        </button>
+      </div>
+      <div className="grid-2">
+        <div className="field">
+          <label htmlFor="new-class-name">Class Name</label>
+          <input
+            id="new-class-name"
+            type="text"
+            className="input"
+            placeholder="e.g. Cloud Computing"
+            value={newClassName}
+            onChange={(e) => setNewClassName(e.target.value)}
+            required
+          />
+        </div>
+        <div className="field">
+          <label htmlFor="new-class-code">Class Code</label>
+          <input
+            id="new-class-code"
+            type="text"
+            className="input"
+            placeholder="e.g. BCA501"
+            value={newClassCode}
+            onChange={(e) => setNewClassCode(e.target.value)}
+            required
+          />
+        </div>
+      </div>
+      <div className="grid-2">
+        <div className="field">
+          <label htmlFor="new-class-semester">Semester</label>
+          <select
+            id="new-class-semester"
+            className="select"
+            value={newClassSemester}
+            onChange={(e) => setNewClassSemester(e.target.value)}
+            required
+          >
+            {SEMESTERS.map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="field">
+          <label htmlFor="new-class-batch">Batch</label>
+          <select
+            id="new-class-batch"
+            className="select"
+            value={newClassBatch}
+            onChange={(e) => setNewClassBatch(e.target.value)}
+            required
+          >
+            {BATCHES.map((b) => (
+              <option key={b} value={b}>
+                {b}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+      <div className="field">
+        <label htmlFor="new-class-desc">Description (optional)</label>
+        <input
+          id="new-class-desc"
+          type="text"
+          className="input"
+          placeholder="Short overview of this class"
+          value={newClassDesc}
+          onChange={(e) => setNewClassDesc(e.target.value)}
+        />
+      </div>
+      <div className="field">
+        <label>Class Materials (optional)</label>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+          <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer' }}>
+            <Video size={14} />
+            Upload Videos
+            <input
+              type="file"
+              accept="video/*"
+              multiple
+              hidden
+              onChange={(e) => {
+                handleAddClassMedia('Video', e.target.files);
+                e.target.value = '';
+              }}
+            />
+          </label>
+          <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer' }}>
+            <Image size={14} />
+            Upload Photos
+            <input
+              type="file"
+              accept="image/*"
+              multiple
+              hidden
+              onChange={(e) => {
+                handleAddClassMedia('Photo', e.target.files);
+                e.target.value = '';
+              }}
+            />
+          </label>
+          <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer' }}>
+            <FileText size={14} />
+            Upload PDF
+            <input
+              type="file"
+              accept="application/pdf,.pdf"
+              multiple
+              hidden
+              onChange={(e) => {
+                handleAddClassMedia('PDF', e.target.files);
+                e.target.value = '';
+              }}
+            />
+          </label>
+          <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer' }}>
+            <Mic size={14} />
+            Upload Audios
+            <input
+              type="file"
+              accept="audio/*"
+              multiple
+              hidden
+              onChange={(e) => {
+                handleAddClassMedia('Audio', e.target.files);
+                e.target.value = '';
+              }}
+            />
+          </label>
+        </div>
+        {newClassFiles.length > 0 ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', marginTop: '0.5rem' }}>
+            {newClassFiles.map((item, idx) => (
+              <div key={`${item.file.name}-${idx}`} className="member-chip">
+                <span style={{ fontSize: '0.84rem' }}>
+                  <strong>{item.category}:</strong> {item.file.name} ({formatBytes(item.file.size)})
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setNewClassFiles((prev) => prev.filter((_, i) => i !== idx))}
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+      <div>
+        <button type="submit" className="btn btn-primary btn-sm" disabled={creatingClass}>
+          <Plus size={14} />
+          {creatingClass ? 'Creating...' : 'Create Class'}
+        </button>
+      </div>
+    </form>
+  ) : null;
+
   if (classes.length === 0) {
     return (
       <div className="card">
+        <div className="card-header">
+          <div>
+            <h2 className="card-title">Class Spaces</h2>
+            <p className="muted" style={{ margin: '0.2rem 0 0' }}>
+              {isTeacherOrAdmin
+                ? 'Create a class to upload notes and assignments.'
+                : 'View shared class notes and materials in real time.'}
+            </p>
+          </div>
+          {isTeacherOrAdmin ? (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  setError('');
+                  setShowCreateClass((prev) => !prev);
+                }}
+              >
+                <Plus size={14} />
+                Upload Classes
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() =>
+                  setError('Please create or select a class first before uploading an assignment.')
+                }
+              >
+                <ClipboardCheck size={14} />
+                Upload Assignment
+              </button>
+            </div>
+          ) : null}
+        </div>
+
+        {actionMsg ? <div className="alert alert-success">{actionMsg}</div> : null}
+        {error ? <div className="alert alert-error">{error}</div> : null}
+        {createClassForm}
+
         <EmptyState
           title="No classes assigned yet"
-          description="Ask your department admin to enroll you in a class."
+          description={
+            isTeacherOrAdmin
+              ? 'Click "Upload Classes" above to create your first class, or ask an administrator to enroll you.'
+              : 'Ask your department admin to enroll you in a class.'
+          }
         />
       </div>
     );
@@ -297,7 +694,30 @@ export function ClassesPage() {
             View shared class notes and materials in real time.
           </p>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+          {isTeacherOrAdmin ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  setError('');
+                  setShowCreateClass((prev) => !prev);
+                }}
+              >
+                <Plus size={14} />
+                Upload Classes
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setClassSubTab('assignments')}
+              >
+                <ClipboardCheck size={14} />
+                Upload Assignment
+              </button>
+            </>
+          ) : null}
           <span className="badge badge-approved" style={{ gap: '0.3rem' }}>
             <Radio size={12} />
             Live
@@ -316,6 +736,7 @@ export function ClassesPage() {
       {wakeMsg ? <div className="alert alert-info">{wakeMsg}</div> : null}
       {actionMsg ? <div className="alert alert-success">{actionMsg}</div> : null}
       {error ? <div className="alert alert-error">{error}</div> : null}
+      {createClassForm}
 
       <div className="class-layout">
         <div className="class-sidebar">
@@ -345,8 +766,8 @@ export function ClassesPage() {
                   <h3 className="card-title">
                     {selectedClass.code} — {selectedClass.name}
                   </h3>
-                  {myMemberRole ? (
-                    <span className="badge badge-role">{myMemberRole}</span>
+                  {effectiveMemberRole ? (
+                    <span className="badge badge-role">{effectiveMemberRole}</span>
                   ) : profile?.role === 'administrator' ? (
                     <span className="badge badge-role">Admin view</span>
                   ) : null}
@@ -376,20 +797,92 @@ export function ClassesPage() {
                     <ClipboardCheck size={14} />
                     Assignments
                   </button>
+                  {isTeacherOrAdmin || isAdmin ? (
+                    <button
+                      type="button"
+                      className={`pill ${classSubTab === 'students' ? 'active' : ''}`}
+                      onClick={() => setClassSubTab('students')}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}
+                    >
+                      <Users size={14} />
+                      Students ({enrolledStudents.length})
+                    </button>
+                  ) : null}
                 </div>
               </div>
 
-              {classSubTab === 'assignments' ? (
+              {classSubTab === 'students' ? (
+                loadingStudents ? (
+                  <LoadingState message="Loading enrolled students..." />
+                ) : enrolledStudents.length === 0 ? (
+                  <EmptyState
+                    title="No students enrolled yet"
+                    description="Ask an administrator to enroll students into this class."
+                  />
+                ) : (
+                  <div className="user-list">
+                    {enrolledStudents.map((row) => (
+                      <div key={row.id} className="user-row">
+                        <div className="user-meta">
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                            <strong>{row.profiles?.full_name || 'Student'}</strong>
+                            {row.profiles?.register_number ? (
+                              <span className="badge badge-role">{row.profiles.register_number}</span>
+                            ) : null}
+                          </div>
+                          <span className="muted">{row.profiles?.email || 'No email'}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )
+              ) : classSubTab === 'assignments' ? (
                 <AssignmentsSection
                   classId={selectedClass.id}
                   isClassTeacher={canUploadNotes}
-                  isClassStudent={myMemberRole === 'student'}
+                  isClassStudent={effectiveMemberRole === 'student'}
                 />
               ) : (
                 <>
                   {canUploadNotes ? (
                 <form className="subpanel form-stack" onSubmit={handleUploadNote} style={{ marginBottom: '1rem' }}>
                   <strong>Upload Class Note</strong>
+                  <div className="grid-2">
+                    <div className="field">
+                      <label htmlFor="note-semester">Semester *</label>
+                      <select
+                        id="note-semester"
+                        className="select"
+                        value={noteSemester}
+                        onChange={(e) => setNoteSemester(e.target.value)}
+                        required
+                      >
+                        <option value="">Select Semester</option>
+                        {SEMESTERS.map((s) => (
+                          <option key={s} value={s}>
+                            {s}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="note-batch">Batch *</label>
+                      <select
+                        id="note-batch"
+                        className="select"
+                        value={noteBatch}
+                        onChange={(e) => setNoteBatch(e.target.value)}
+                        required
+                      >
+                        <option value="">Select Batch</option>
+                        {BATCHES.map((b) => (
+                          <option key={b} value={b}>
+                            {b}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
                   <div className="field">
                     <label htmlFor="note-title">Title (Optional)</label>
                     <input
@@ -412,7 +905,11 @@ export function ClassesPage() {
                     />
                   </div>
                   <div>
-                    <button type="submit" className="btn btn-primary btn-sm" disabled={uploading || !noteFile}>
+                    <button
+                      type="submit"
+                      className="btn btn-primary btn-sm"
+                      disabled={uploading || !noteFile || !noteSemester || !noteBatch}
+                    >
                       <Upload size={14} />
                       {uploading ? 'Uploading...' : 'Upload Note'}
                     </button>
@@ -420,24 +917,79 @@ export function ClassesPage() {
                 </form>
               ) : null}
 
+              <div className="filter-bar" style={{ marginBottom: '0.75rem' }}>
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <select
+                    className="select"
+                    style={{ width: 'auto', minHeight: '36px' }}
+                    value={filterSemester}
+                    onChange={(e) => setFilterSemester(e.target.value)}
+                  >
+                    <option value="ALL">
+                      {profile?.role === 'student' ? 'Select Semester' : 'All Semesters'}
+                    </option>
+                    {SEMESTERS.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    className="select"
+                    style={{ width: 'auto', minHeight: '36px' }}
+                    value={filterBatch}
+                    onChange={(e) => setFilterBatch(e.target.value)}
+                  >
+                    <option value="ALL">
+                      {profile?.role === 'student' ? 'Select Batch' : 'All Batches'}
+                    </option>
+                    {BATCHES.map((b) => (
+                      <option key={b} value={b}>
+                        {b}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {(() => {
+                const isStudent = profile?.role === 'student';
+                const missingStudentSelection =
+                  isStudent && (filterSemester === 'ALL' || filterBatch === 'ALL');
+                const visibleNotes = missingStudentSelection
+                  ? []
+                  : notes.filter((n) => {
+                      const t = (n.title || '').toUpperCase();
+                      if (filterSemester !== 'ALL' && !t.includes(`[${filterSemester}`)) return false;
+                      if (filterBatch !== 'ALL' && !t.includes(`${filterBatch.toUpperCase()}]`)) return false;
+                      return true;
+                    });
+
+                return (
+                  <>
               <h4 style={{ margin: '0 0 0.65rem', fontSize: '0.98rem' }}>
-                Class Notes ({notes.length})
+                Class Notes ({visibleNotes.length})
               </h4>
 
               {loadingNotes ? (
                 <LoadingState message="Loading notes..." />
-              ) : notes.length === 0 ? (
+              ) : missingStudentSelection ? (
                 <EmptyState
-                  title="No notes shared yet"
+                  title="Select your Semester & Batch"
+                  description="Choose both your Semester (S1–S6) and Batch (A Batch / B Batch) above to view your notes."
+                />
+              ) : visibleNotes.length === 0 ? (
+                <EmptyState
+                  title="No notes found for this Semester & Batch"
                   description={
                     canUploadNotes
-                      ? 'Use the form above to upload your first note for this class.'
-                      : 'Notes uploaded by your teacher will appear here automatically.'
+                      ? 'Use the form above to upload a note for this Semester and Batch.'
+                      : 'Check that you selected the correct Semester and Batch.'
                   }
                 />
               ) : (
                 <div className="user-list">
-                  {notes.map((note) => {
+                  {visibleNotes.map((note) => {
                     const canDelete = note.owner_id === user?.id || profile?.role === 'administrator';
                     const isBusy = busyId === note.id;
 
@@ -446,7 +998,18 @@ export function ClassesPage() {
                         <div className="user-meta">
                           <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
                             <FileText size={16} color="var(--primary)" />
-                            <strong>{note.title || note.file_name}</strong>
+                            {(() => {
+                              const rawTitle = note.title || note.file_name;
+                              const m = rawTitle.match(/^\[(S[1-6])\s*\|\s*(A Batch|B Batch)\]\s*(.*)$/i);
+                              if (!m) return <strong>{rawTitle}</strong>;
+                              return (
+                                <>
+                                  <strong>{m[3] || note.file_name}</strong>
+                                  <span className="badge badge-role">{m[1].toUpperCase()}</span>
+                                  <span className="badge badge-role">{m[2]}</span>
+                                </>
+                              );
+                            })()}
                             {renderNoteIndexBadge(note.index_status)}
                           </div>
                           <span className="muted">
@@ -496,6 +1059,9 @@ export function ClassesPage() {
                   })}
                 </div>
               )}
+                  </>
+                );
+              })()}
                 </>
               )}
             </>
