@@ -1,26 +1,88 @@
-import { useCallback, useEffect, useState } from 'react';
-import { CalendarClock, CheckCircle2, Clock, Download, Plus, Trash2, Upload, Users } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CalendarClock,
+  CheckCircle2,
+  Clock,
+  Download,
+  ImagePlus,
+  Plus,
+  Trash2,
+  Upload,
+  Users,
+  X,
+} from 'lucide-react';
 import { EmptyState, ErrorState, LoadingState } from './StateViews';
 import { useAuth } from '../hooks/useAuth';
 import { formatIST, istInputToUtcIso } from '../lib/date';
 import { createSignedDownloadUrl, formatBytes, sanitizeFileName } from '../lib/files';
 import { supabase } from '../lib/supabase';
 
+const SEMESTERS = ['S1', 'S2', 'S3', 'S4', 'S5', 'S6'];
+const BATCHES = ['A Batch', 'B Batch'];
+const TITLE_TAG_REGEX = /^\[(S[1-6])\s*\|\s*(A Batch|B Batch)\]\s*(.*)$/i;
+const PHOTOS_MARKER_REGEX = /\n?<!--PHOTOS:(.*?)-->\s*$/s;
+
+function isSchemaColumnError(err) {
+  const msg = err?.message || '';
+  return (
+    err?.code === '42703' ||
+    err?.code === 'PGRST204' ||
+    /semester|batch|question_photos/i.test(msg)
+  );
+}
+
+function parseAssignmentMeta(assignment) {
+  const rawTitle = assignment?.title || '';
+  const titleMatch = rawTitle.match(TITLE_TAG_REGEX);
+
+  const semester = assignment?.semester || (titleMatch ? titleMatch[1].toUpperCase() : '');
+  const batch = assignment?.batch || (titleMatch ? titleMatch[2] : '');
+  const displayTitle = titleMatch ? titleMatch[3] || rawTitle : rawTitle;
+
+  const rawDesc = assignment?.description || '';
+  const photoMatch = rawDesc.match(PHOTOS_MARKER_REGEX);
+  let markerPhotos = [];
+  if (photoMatch) {
+    try {
+      const parsed = JSON.parse(photoMatch[1]);
+      if (Array.isArray(parsed)) markerPhotos = parsed;
+    } catch {
+      markerPhotos = [];
+    }
+  }
+
+  const cleanDescription = rawDesc.replace(PHOTOS_MARKER_REGEX, '').trim();
+  const columnPhotos = Array.isArray(assignment?.question_photos)
+    ? assignment.question_photos.filter(Boolean)
+    : [];
+  const photoPaths = columnPhotos.length > 0 ? columnPhotos : markerPhotos;
+
+  return { semester, batch, displayTitle, cleanDescription, photoPaths };
+}
+
 export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) {
   const { user, profile } = useAuth();
   const isAdmin = profile?.role === 'administrator';
 
   const [assignments, setAssignments] = useState([]);
+  const [photoUrls, setPhotoUrls] = useState({});
   const [mySubmissions, setMySubmissions] = useState({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [actionMsg, setActionMsg] = useState('');
 
   // Teacher: create assignment form
+  const [semester, setSemester] = useState('');
+  const [batch, setBatch] = useState('');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [deadlineIst, setDeadlineIst] = useState('');
+  const [questionPhotos, setQuestionPhotos] = useState([]);
   const [creating, setCreating] = useState(false);
+
+  // Filter state (mirrors Class Notes semester & batch filtering)
+  const [filterSemester, setFilterSemester] = useState('ALL');
+  const [filterBatch, setFilterBatch] = useState('ALL');
 
   // Student: per-assignment selected file & upload state
   const [selectedFiles, setSelectedFiles] = useState({});
@@ -31,16 +93,52 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
   const [rosterLoading, setRosterLoading] = useState(false);
   const [rosterRows, setRosterRows] = useState([]);
 
+  const signQuestionPhotoUrls = useCallback(async (list) => {
+    const allPaths = Array.from(
+      new Set(list.flatMap((a) => parseAssignmentMeta(a).photoPaths))
+    );
+    if (allPaths.length === 0) {
+      setPhotoUrls({});
+      return;
+    }
+
+    const { data, error: signErr } = await supabase.storage
+      .from('notes')
+      .createSignedUrls(allPaths, 3600);
+
+    if (signErr || !data) return;
+
+    const map = {};
+    for (const item of data) {
+      if (item.path && item.signedUrl) {
+        map[item.path] = item.signedUrl;
+      }
+    }
+    setPhotoUrls(map);
+  }, []);
+
   const loadAssignments = useCallback(async () => {
     if (!classId || !user) return;
     setLoading(true);
     setError('');
 
-    const { data, error: fetchErr } = await supabase
+    let { data, error: fetchErr } = await supabase
       .from('assignments')
-      .select('id, class_id, created_by, title, description, deadline, created_at')
+      .select(
+        'id, class_id, created_by, title, description, deadline, semester, batch, question_photos, created_at'
+      )
       .eq('class_id', classId)
       .order('deadline', { ascending: true });
+
+    if (fetchErr && isSchemaColumnError(fetchErr)) {
+      const fallback = await supabase
+        .from('assignments')
+        .select('id, class_id, created_by, title, description, deadline, created_at')
+        .eq('class_id', classId)
+        .order('deadline', { ascending: true });
+      data = fallback.data;
+      fetchErr = fallback.error;
+    }
 
     if (fetchErr) {
       setError(fetchErr.message || 'Failed to load assignments.');
@@ -50,6 +148,7 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
 
     const list = data || [];
     setAssignments(list);
+    await signQuestionPhotoUrls(list);
 
     if (isClassStudent && list.length > 0) {
       const { data: subs, error: subErr } = await supabase
@@ -73,12 +172,44 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
     }
 
     setLoading(false);
-  }, [classId, user, isClassStudent]);
+  }, [classId, user, isClassStudent, signQuestionPhotoUrls]);
 
   useEffect(() => {
     setInspectAssignment(null);
     loadAssignments();
   }, [loadAssignments]);
+
+  const questionPhotosRef = useRef([]);
+  questionPhotosRef.current = questionPhotos;
+
+  useEffect(() => {
+    return () => {
+      for (const item of questionPhotosRef.current) {
+        URL.revokeObjectURL(item.previewUrl);
+      }
+    };
+  }, []);
+
+  function handleSelectQuestionPhotos(fileList) {
+    const picked = Array.from(fileList || []).filter((f) => f.type.startsWith('image/'));
+    if (picked.length === 0) return;
+
+    setQuestionPhotos((prev) => [
+      ...prev,
+      ...picked.map((file) => ({
+        file,
+        previewUrl: URL.createObjectURL(file),
+      })),
+    ]);
+  }
+
+  function handleRemoveQuestionPhoto(index) {
+    setQuestionPhotos((prev) => {
+      const target = prev[index];
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((_, idx) => idx !== index);
+    });
+  }
 
   async function handleCreateAssignment(e) {
     e.preventDefault();
@@ -86,7 +217,13 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
     setActionMsg('');
 
     const cleanTitle = title.trim();
+    const cleanDesc = description.trim();
     const utcDeadline = istInputToUtcIso(deadlineIst);
+
+    if (!semester || !batch) {
+      setError('Please select both Semester (S1–S6) and Batch (A Batch / B Batch).');
+      return;
+    }
     if (cleanTitle.length < 2) {
       setError('Assignment title must be at least 2 characters.');
       return;
@@ -97,34 +234,103 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
     }
 
     setCreating(true);
-    const { data, error: insertErr } = await supabase
-      .from('assignments')
-      .insert({
-        class_id: classId,
-        created_by: user.id,
-        title: cleanTitle,
-        description: description.trim() || null,
-        deadline: utcDeadline,
-      })
-      .select('id, class_id, created_by, title, description, deadline, created_at')
-      .single();
+    const uploadedPaths = [];
 
-    if (insertErr) {
-      setError(insertErr.message || 'Failed to create assignment.');
-    } else if (data) {
-      setAssignments((prev) =>
-        [...prev, data].sort((a, b) => new Date(a.deadline) - new Date(b.deadline))
-      );
-      setTitle('');
-      setDescription('');
-      setDeadlineIst('');
-      setActionMsg(`Created assignment "${data.title}".`);
+    try {
+      for (let i = 0; i < questionPhotos.length; i += 1) {
+        const file = questionPhotos[i].file;
+        const safeName = sanitizeFileName(file.name);
+        const storagePath = `${classId}/assignments/${Date.now()}_${i}_${safeName}`;
+
+        const { error: upErr } = await supabase.storage
+          .from('notes')
+          .upload(storagePath, file, {
+            contentType: file.type || 'image/jpeg',
+            upsert: false,
+          });
+
+        if (upErr) throw upErr;
+        uploadedPaths.push(storagePath);
+      }
+
+      let { data, error: insertErr } = await supabase
+        .from('assignments')
+        .insert({
+          class_id: classId,
+          created_by: user.id,
+          title: cleanTitle,
+          description: cleanDesc || null,
+          deadline: utcDeadline,
+          semester,
+          batch,
+          question_photos: uploadedPaths,
+        })
+        .select(
+          'id, class_id, created_by, title, description, deadline, semester, batch, question_photos, created_at'
+        )
+        .single();
+
+      if (insertErr && isSchemaColumnError(insertErr)) {
+        const descWithMarker =
+          uploadedPaths.length > 0
+            ? `${cleanDesc ? `${cleanDesc}\n` : ''}<!--PHOTOS:${JSON.stringify(uploadedPaths)}-->`
+            : cleanDesc || null;
+
+        const fallbackRes = await supabase
+          .from('assignments')
+          .insert({
+            class_id: classId,
+            created_by: user.id,
+            title: `[${semester} | ${batch}] ${cleanTitle}`,
+            description: descWithMarker,
+            deadline: utcDeadline,
+          })
+          .select('id, class_id, created_by, title, description, deadline, created_at')
+          .single();
+
+        data = fallbackRes.data;
+        insertErr = fallbackRes.error;
+      }
+
+      if (insertErr) {
+        if (uploadedPaths.length > 0) {
+          await supabase.storage.from('notes').remove(uploadedPaths);
+        }
+        throw insertErr;
+      }
+
+      if (data) {
+        const nextList = [...assignments, data].sort(
+          (a, b) => new Date(a.deadline) - new Date(b.deadline)
+        );
+        setAssignments(nextList);
+        await signQuestionPhotoUrls(nextList);
+        setTitle('');
+        setDescription('');
+        setDeadlineIst('');
+        for (const item of questionPhotos) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+        setQuestionPhotos([]);
+        setActionMsg(
+          uploadedPaths.length > 0
+            ? `Created assignment "${cleanTitle}" (${semester} · ${batch}) with ${uploadedPaths.length} photo(s).`
+            : `Created assignment "${cleanTitle}" (${semester} · ${batch}).`
+        );
+      }
+    } catch (err) {
+      if (uploadedPaths.length > 0) {
+        await supabase.storage.from('notes').remove(uploadedPaths);
+      }
+      setError(err.message || 'Failed to create assignment.');
+    } finally {
+      setCreating(false);
     }
-    setCreating(false);
   }
 
   async function handleDeleteAssignment(assignment) {
-    if (!window.confirm(`Delete assignment "${assignment.title}" and all its submissions?`)) {
+    const meta = parseAssignmentMeta(assignment);
+    if (!window.confirm(`Delete assignment "${meta.displayTitle}" and all its submissions?`)) {
       return;
     }
     setError('');
@@ -140,11 +346,15 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
       return;
     }
 
+    if (meta.photoPaths.length > 0) {
+      await supabase.storage.from('notes').remove(meta.photoPaths);
+    }
+
     setAssignments((prev) => prev.filter((a) => a.id !== assignment.id));
     if (inspectAssignment?.id === assignment.id) {
       setInspectAssignment(null);
     }
-    setActionMsg(`Deleted assignment "${assignment.title}".`);
+    setActionMsg(`Deleted assignment "${meta.displayTitle}".`);
   }
 
   async function handleStudentSubmit(e, assignment) {
@@ -152,6 +362,7 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
     const file = selectedFiles[assignment.id];
     if (!file) return;
 
+    const meta = parseAssignmentMeta(assignment);
     setUploadingId(assignment.id);
     setError('');
     setActionMsg('');
@@ -192,7 +403,6 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
           throw updErr;
         }
 
-        // Remove previous file after successful replacement
         await supabase.storage.from('submissions').remove([existing.storage_path]);
         setMySubmissions((prev) => ({ ...prev, [assignment.id]: updated }));
       } else {
@@ -221,7 +431,7 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
 
       setSelectedFiles((prev) => ({ ...prev, [assignment.id]: null }));
       e.target.reset();
-      setActionMsg(`Submitted "${file.name}" for ${assignment.title}.`);
+      setActionMsg(`Submitted "${file.name}" for ${meta.displayTitle}.`);
     } catch (err) {
       setError(err.message || 'Failed to submit assignment.');
     } finally {
@@ -289,7 +499,24 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
     }
   }
 
+  const isStudent = profile?.role === 'student';
+  const missingStudentSelection =
+    isStudent && (filterSemester === 'ALL' || filterBatch === 'ALL');
+
+  const visibleAssignments = useMemo(() => {
+    if (missingStudentSelection) return [];
+    return assignments.filter((a) => {
+      const meta = parseAssignmentMeta(a);
+      if (filterSemester !== 'ALL' && meta.semester !== filterSemester) return false;
+      if (filterBatch !== 'ALL' && meta.batch.toUpperCase() !== filterBatch.toUpperCase()) {
+        return false;
+      }
+      return true;
+    });
+  }, [assignments, filterSemester, filterBatch, missingStudentSelection]);
+
   const submittedCount = rosterRows.filter((r) => Boolean(r.submission)).length;
+  const inspectMeta = inspectAssignment ? parseAssignmentMeta(inspectAssignment) : null;
 
   return (
     <div className="form-stack">
@@ -299,9 +526,48 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
       {isClassTeacher ? (
         <form className="subpanel form-stack" onSubmit={handleCreateAssignment}>
           <strong>Create Assignment Drop Box</strong>
+
           <div className="grid-2">
             <div className="field">
-              <label htmlFor="assign-title">Title</label>
+              <label htmlFor="assign-semester">Semester *</label>
+              <select
+                id="assign-semester"
+                className="select"
+                value={semester}
+                onChange={(e) => setSemester(e.target.value)}
+                required
+              >
+                <option value="">Select Semester</option>
+                {SEMESTERS.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="field">
+              <label htmlFor="assign-batch">Batch *</label>
+              <select
+                id="assign-batch"
+                className="select"
+                value={batch}
+                onChange={(e) => setBatch(e.target.value)}
+                required
+              >
+                <option value="">Select Batch</option>
+                {BATCHES.map((b) => (
+                  <option key={b} value={b}>
+                    {b}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid-2">
+            <div className="field">
+              <label htmlFor="assign-title">Title *</label>
               <input
                 id="assign-title"
                 type="text"
@@ -314,7 +580,7 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
             </div>
 
             <div className="field">
-              <label htmlFor="assign-deadline">Deadline (IST — Asia/Kolkata)</label>
+              <label htmlFor="assign-deadline">Deadline (IST — Asia/Kolkata) *</label>
               <input
                 id="assign-deadline"
                 type="datetime-local"
@@ -327,19 +593,66 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
           </div>
 
           <div className="field">
-            <label htmlFor="assign-desc">Instructions (Optional)</label>
+            <label htmlFor="assign-desc">Instructions / Question Text (Optional)</label>
             <input
               id="assign-desc"
               type="text"
               className="input"
-              placeholder="Upload a single PDF or ZIP report"
+              placeholder="Write question details or submission instructions"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
             />
           </div>
 
+          <div className="field">
+            <label>Upload Question Photos (Optional)</label>
+            <div className="photo-upload-box">
+              <label className="photo-upload-trigger">
+                <ImagePlus size={18} color="var(--primary)" />
+                <span>Choose Question Photo(s)</span>
+                <span className="muted">PNG, JPG, WEBP — multiple allowed</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  hidden
+                  onChange={(e) => {
+                    handleSelectQuestionPhotos(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+
+              {questionPhotos.length > 0 ? (
+                <div className="photo-preview-grid">
+                  {questionPhotos.map((item, idx) => (
+                    <div key={`${item.file.name}-${idx}`} className="photo-thumb-card">
+                      <img src={item.previewUrl} alt={item.file.name} />
+                      <div className="photo-thumb-meta">
+                        <span title={item.file.name}>{item.file.name}</span>
+                        <span className="muted">{formatBytes(item.file.size)}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="photo-remove-btn"
+                        aria-label={`Remove ${item.file.name}`}
+                        onClick={() => handleRemoveQuestionPhoto(idx)}
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          </div>
+
           <div>
-            <button type="submit" className="btn btn-primary btn-sm" disabled={creating}>
+            <button
+              type="submit"
+              className="btn btn-primary btn-sm"
+              disabled={creating || !semester || !batch}
+            >
               <Plus size={14} />
               {creating ? 'Creating...' : 'Create Assignment'}
             </button>
@@ -347,22 +660,65 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
         </form>
       ) : null}
 
+      <div className="filter-bar" style={{ marginBottom: 0 }}>
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+          <select
+            className="select"
+            style={{ width: 'auto', minHeight: '36px' }}
+            aria-label="Filter assignments by semester"
+            value={filterSemester}
+            onChange={(e) => setFilterSemester(e.target.value)}
+          >
+            <option value="ALL">
+              {isStudent ? 'Select Semester' : 'All Semesters'}
+            </option>
+            {SEMESTERS.map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}
+          </select>
+          <select
+            className="select"
+            style={{ width: 'auto', minHeight: '36px' }}
+            aria-label="Filter assignments by batch"
+            value={filterBatch}
+            onChange={(e) => setFilterBatch(e.target.value)}
+          >
+            <option value="ALL">
+              {isStudent ? 'Select Batch' : 'All Batches'}
+            </option>
+            {BATCHES.map((b) => (
+              <option key={b} value={b}>
+                {b}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
       {loading ? (
         <LoadingState message="Loading assignments..." />
       ) : error && assignments.length === 0 ? (
         <ErrorState message={error} onRetry={loadAssignments} />
-      ) : assignments.length === 0 ? (
+      ) : missingStudentSelection ? (
         <EmptyState
-          title="No assignments yet"
+          title="Select your Semester & Batch"
+          description="Choose both your Semester (S1–S6) and Batch (A Batch / B Batch) above to view assignments."
+        />
+      ) : visibleAssignments.length === 0 ? (
+        <EmptyState
+          title="No assignments found for this Semester & Batch"
           description={
             isClassTeacher
-              ? 'Create an assignment above with an IST deadline.'
-              : 'Your teacher has not posted any assignments for this class yet.'
+              ? 'Create an assignment above for this Semester and Batch.'
+              : 'Check that you selected the correct Semester and Batch.'
           }
         />
       ) : (
         <div className="user-list">
-          {assignments.map((a) => {
+          {visibleAssignments.map((a) => {
+            const meta = parseAssignmentMeta(a);
             const isPastDeadline = Date.now() > new Date(a.deadline).getTime();
             const mySub = mySubmissions[a.id];
 
@@ -370,15 +726,17 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
               <div key={a.id} className="subpanel">
                 <div className="card-header" style={{ marginBottom: 0 }}>
                   <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                      <strong>{a.title}</strong>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                      <strong>{meta.displayTitle}</strong>
+                      {meta.semester ? <span className="badge badge-role">{meta.semester}</span> : null}
+                      {meta.batch ? <span className="badge badge-role">{meta.batch}</span> : null}
                       <span className={`badge ${isPastDeadline ? 'badge-rejected' : 'badge-approved'}`}>
                         {isPastDeadline ? 'Closed' : 'Open'}
                       </span>
                     </div>
-                    {a.description ? (
-                      <p className="muted" style={{ margin: '0.2rem 0 0' }}>
-                        {a.description}
+                    {meta.cleanDescription ? (
+                      <p className="muted" style={{ margin: '0.25rem 0 0' }}>
+                        {meta.cleanDescription}
                       </p>
                     ) : null}
                     <p
@@ -415,6 +773,35 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
                     </div>
                   ) : null}
                 </div>
+
+                {meta.photoPaths.length > 0 ? (
+                  <div className="question-photo-section">
+                    <span className="muted" style={{ fontWeight: 600 }}>
+                      Question Photos ({meta.photoPaths.length})
+                    </span>
+                    <div className="question-photo-grid">
+                      {meta.photoPaths.map((path, idx) => {
+                        const signedUrl = photoUrls[path];
+                        return signedUrl ? (
+                          <a
+                            key={path}
+                            href={signedUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="question-photo-card"
+                            title="Open full size"
+                          >
+                            <img src={signedUrl} alt={`Question photo ${idx + 1}`} />
+                          </a>
+                        ) : (
+                          <div key={path} className="question-photo-placeholder">
+                            Loading photo...
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
 
                 {isClassStudent ? (
                   <div
@@ -461,7 +848,7 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
                         <input
                           type="file"
                           className="input"
-                          aria-label={`Upload submission for ${a.title}`}
+                          aria-label={`Upload submission for ${meta.displayTitle}`}
                           onChange={(e) =>
                             setSelectedFiles((prev) => ({
                               ...prev,
@@ -497,7 +884,7 @@ export function AssignmentsSection({ classId, isClassTeacher, isClassStudent }) 
           <div className="card-header">
             <div>
               <h4 className="card-title" style={{ fontSize: '1rem' }}>
-                Submissions: {inspectAssignment.title}
+                Submissions: {inspectMeta?.displayTitle}
               </h4>
               <p className="muted" style={{ margin: '0.2rem 0 0' }}>
                 Submitted {submittedCount} of {rosterRows.length} enrolled students · Deadline{' '}
